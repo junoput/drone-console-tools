@@ -4,16 +4,25 @@ Console tools for accessing and modifying INAV / Betaflight flight
 controllers and their remote controllers (RadioMaster / EdgeTX) over a
 USB-C serial link — no Configurator needed.
 
+Firmware-agnostic: the serial / MSP / CLI plumbing is identical on INAV and
+Betaflight, so `drone status`, `info`, `debug`, `gps`, `blackbox`, etc. work
+on either. Firmware family is auto-detected (MSP_FC_VARIANT / `version`
+banner) and commands that differ (e.g. the DFU bootloader command) adapt
+automatically.
+
 The reference hardware is a **LionBee V2** (INAV 9 + ELRS-over-SPI) paired
-with a **RadioMaster Pocket** TX; commands and defaults are written around
-it, but the serial / MSP / CLI plumbing applies to any INAV or Betaflight
-FC.
+with a **RadioMaster Pocket** TX, and a **Speedy Bee** (Betaflight 4.5 +
+HGLRC M100-5883 GPS); ELRS/UID defaults are LionBee-specific, but the rest is
+generic.
 
 ## Why use these
 
-- **Quick FC/TX access** — `drone status`/`connect`/`debug` and
+- **Quick FC/TX access** — `drone status`/`info`/`connect`/`debug` and
   `controller status`/`connect`/`cmd` skip manually hunting for serial
   ports and opening `screen` sessions.
+- **GPS troubleshooting** — `drone gps` shows live fix (sats / 2D-3D /
+  position) and checks the GPS config (feature, UART assignment, provider,
+  baud); `drone gps --dump <cli.txt>` audits a saved config offline.
 - **Faster build/flash loop** — `drone dfu` + `drone flash` + `drone
   restore` reflash and restore EEPROM config (UID, rate, aux) in one go,
   no Configurator needed.
@@ -23,7 +32,7 @@ FC.
 - **Blackbox + PID workflow** — `drone blackbox download/plot`, `drone
   pid`, and `pid_tuner/` turn a flight log into PID recommendations (experimental).
 - **Automated regression testing** — `drone test [--hardware]
-  [--integration]` runs the pytest suite (54 tests) against real hardware
+  [--integration]` runs the pytest suite (60 tests) against real hardware
   to catch config/firmware regressions.
 
 ## Environment setup
@@ -85,8 +94,10 @@ Run `./drone help` for the full command reference. Summary:
 
 ### Serial / CLI
 - `drone status` — list USB serial ports, DFU devices, firmware in `bin/`,
-  and probe for the FC (MSP or CLI prompt).
-- `drone connect` — open an interactive INAV CLI session via `screen`
+  and probe for the FC (MSP or CLI prompt), reporting the firmware family.
+- `drone info` — print detected firmware family (INAV / Betaflight) and the
+  full `version` banner.
+- `drone connect` — open an interactive CLI session via `screen`
   @ 115200. `Ctrl-A` then `k` to exit `screen`.
 - `drone debug "<cmd>"` — send one CLI command, print the response, and
   return to MSP mode. Use this for one-shot queries:
@@ -99,11 +110,26 @@ Run `./drone help` for the full command reference. Summary:
   `drone debug` call therefore causes a ~5-10s USB re-enumeration after
   it prints its result — expected, not an error. Don't pipe rapid
   back-to-back `drone debug` calls; if you need repeated polling, use
-  `drone benchmark` instead (keeps one connection open).
+  `drone benchmark` instead (keeps one connection open). Betaflight does
+  not reboot on CLI exit, so this delay does not apply there.
+
+### GPS
+- `drone gps` — diagnose GPS. Polls `MSP_RAW_GPS` for live fix
+  (satellites, 2D/3D, lat/lon/alt, HDOP), then reads the GPS-relevant config
+  over CLI (feature GPS, which UART has the GPS function + its baud,
+  `gps_provider`, `gps_auto_baud`, `gps_sbas_mode`) and prints a verdict —
+  distinguishing "no data at all" (feature/port/baud) from "port OK but 0
+  sats" (wiring TX↔RX, power, sky view).
+- `drone gps --dump <cli.txt>` — run the same config audit against a saved
+  CLI dump/diff, no FC needed. Example:
+  ```
+  drone gps --dump BTFL_cli_SPEEDY_BEE_*.txt
+  ```
 
 ### Flashing
-- `drone dfu` — reboot FC into DFU bootloader (FC must be running INAV,
-  port free).
+- `drone dfu` — reboot FC into DFU bootloader (INAV sends `dfu`, Betaflight
+  sends `bl` — chosen from the detected firmware). FC must be running, port
+  free.
 - `drone flash [firmware.bin]` — flash via `dfu-util` (defaults to the
   newest `bin/*.bin`).
 - `drone restore` — re-apply ELRS UID + `rate_index` after a reflash
@@ -261,22 +287,30 @@ the test suite. Not invoked directly.
     v1/v2 response frame, returns `(cmd_id, payload)`.
   - `probe_msp(ser)` — True if the port responds to
     `MSP_PROTOCOL_VERSION`.
+  - `msp_query(ser, cmd, payload)` — send one MSP v1 request, return the
+    matching response payload.
+  - `detect_variant(ser)` — firmware ident via `MSP_FC_VARIANT`
+    (`"INAV"`, `"BTFL"`, …).
+  - `parse_raw_gps(payload)` — decode `MSP_RAW_GPS` (fix, sats, lat/lon,
+    alt, speed, HDOP).
   - Dataflash command IDs: `MSP_DATAFLASH_SUMMARY`, `MSP_DATAFLASH_READ`,
     `MSP_DATAFLASH_ERASE`.
 
 - **`lib/cli.py`**
-  - `InavCLI` — context manager wrapping a CLI session:
+  - `FCCli` — context manager wrapping a CLI session (works on INAV and
+    Betaflight; `InavCLI` is a back-compat alias):
     ```python
-    from lib.cli import InavCLI
-    with InavCLI(port) as cli:
-        print(cli.version())
-        print(cli.get("rssi_source"))
-        cli.set("expresslrs_rate_index", "3")
+    from lib.cli import FCCli
+    with FCCli(port) as cli:
+        print(cli.variant())          # 'inav' or 'betaflight'
+        print(cli.get("gps_provider"))
+        cli.set("gps_auto_baud", "ON")
     ```
-    `__exit__` sends `exit` and closes the port. `save`, `dfu`,
+    `__exit__` sends `exit` and closes the port. `save`, `dfu`, `bl`,
     `defaults`, and `exit` are recognized as reboot-triggering commands —
-    the resulting `SerialException` (USB drops on INAV 9 reboot) is
-    swallowed for these, re-raised for everything else.
+    the resulting `SerialException` (USB drops on reboot) is swallowed for
+    these, re-raised for everything else.
+  - `cli.variant()` — firmware family parsed from the `version` banner.
 
 ---
 
@@ -295,10 +329,13 @@ tests/
 │   ├── test_03_cli_connection.py   # CLI prompt reachable, 'version' returns INAV x.y.z
 │   ├── test_04_elrs_config.py      # receiver_type, UID bytes, rate_index, telemetry feature, rssi_source
 │   └── test_05_elrs_stats.py       # elrs_mavlink ring/adaptive-cap counters in range
-└── mavlink/               # MAVLink-over-ELRS
-    ├── test_backpack.py        # WiFi backpack /config, /mavlink JSON
-    ├── test_udp_stream.py      # MAVLink v1/v2 frames over UDP :14550 (heartbeat, sysid, rate)
-    └── test_adaptive_rate.py   # adaptive MAVLink rate-cap behavior over time
+├── mavlink/               # MAVLink-over-ELRS
+│   ├── test_backpack.py        # WiFi backpack /config, /mavlink JSON
+│   ├── test_udp_stream.py      # MAVLink v1/v2 frames over UDP :14550 (heartbeat, sysid, rate)
+│   └── test_adaptive_rate.py   # adaptive MAVLink rate-cap behavior over time
+└── gps/                    # GPS diagnostics (firmware-generic)
+    ├── test_gps_config.py      # offline: parse/diagnose CLI config (no hardware)
+    └── test_gps_live.py        # hardware: live config audit + MSP_RAW_GPS sanity
 ```
 
 ### Numbered `elrs/` files matter
@@ -335,7 +372,7 @@ Flags (see `tests/conftest.py`):
   14550).
 
 Tests not matching the active flags are auto-skipped, not failed —
-`python3 -m pytest tests/ -q` with no flags collects all 54 tests and
+`python3 -m pytest tests/ -q` with no flags collects all 60 tests and
 skips everything that needs hardware.
 
 ### Hardware-dependent results
