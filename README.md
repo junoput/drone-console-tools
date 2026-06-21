@@ -189,6 +189,24 @@ pip3 install pytest            # drone test
 
 ---
 
+## `elrs_rx.py` — ExpressLRS RX/TX WiFi config tool
+
+When an ELRS receiver (or TX module) is in WiFi mode it serves an HTTP config
+API (default `http://10.0.0.1`, override with `DRONE_RX_IP`). This talks to it
+directly:
+
+- `elrs_rx.py status` — decode `/config`: product, firmware version, bind
+  state, model-match id, UART baud, and the **serial output protocol** — with
+  a verdict.
+- `elrs_rx.py get` — raw `/config` JSON.
+- `elrs_rx.py set-protocol <CRSF|SBUS|MAVLink|...>` — set the RX serial output
+  protocol and verify.
+
+The serial protocol is the usual cause of "ELRS link is up but the flight
+controller sees no channels (RXLOSS)": Betaflight expects **CRSF**, so a
+receiver left on MAVLink/SBUS produces a good RF link with zero channel data.
+`status` flags this; `set-protocol CRSF` fixes it.
+
 ## `controller` — RadioMaster Pocket TX tool
 
 Run `./controller help` for the full reference. Summary:
