@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# drone — LionBee FC (flight controller) tool
+# drone — flight-controller (FC) tool, INAV and Betaflight
 #
-# Provides serial CLI access, flashing, MAVLink sniffing, blackbox
-# download, PID analysis, and ELRS ring benchmark for the LionBee V2 FC.
+# Provides serial CLI access, flashing, GPS diagnostics, MAVLink sniffing,
+# blackbox download, PID analysis, and ELRS ring benchmark over USB-C.
+# Firmware-agnostic: the MSP/CLI plumbing is the same for INAV and Betaflight.
 #
 # Usage: drone <command> [args]
 #
@@ -13,8 +14,16 @@ TOOLS_DIR="$(cd "$(dirname "$0")" && pwd)"
 # bin/ (firmware + blackbox logs) lives at the repo root, alongside this script.
 # Override with DRONE_BIN_DIR if you keep firmware elsewhere.
 HW_DIR="${DRONE_BIN_DIR:-$TOOLS_DIR}"
-DEFAULT_FIRMWARE="$HW_DIR/bin/inav_9.0.1_LIONBEE_V2_REVB_ELRS4.bin"
 BAUD=115200
+
+# Firmware to flash. Override with DRONE_FIRMWARE; otherwise the newest
+# bin/*.bin is used (resolved lazily in cmd_flash/cmd_status).
+DEFAULT_FIRMWARE="${DRONE_FIRMWARE:-}"
+
+# Newest firmware image in bin/, or empty if none.
+_newest_firmware() {
+    ls -t "$HW_DIR/bin/"*.bin 2>/dev/null | head -1 || true
+}
 
 # ── helpers ────────────────────────────────────────────────────────────────
 
@@ -96,6 +105,24 @@ require_pyserial() {
         || die "pyserial not installed. Run: pip3 install pyserial"
 }
 
+# Detect firmware family on a port via MSP_FC_VARIANT: prints inav/betaflight/""
+fc_variant() {
+    local port="$1"
+    # Run from TOOLS_DIR so lib/ imports resolve.
+    ( cd "$TOOLS_DIR" && python3 - "$port" "$BAUD" <<'PYEOF' 2>/dev/null
+import sys, serial
+from lib import msp
+try:
+    s = serial.Serial(sys.argv[1], int(sys.argv[2]), timeout=0.1)
+except Exception:
+    sys.exit(0)
+v = msp.detect_variant(s).upper()
+s.close()
+print("betaflight" if v == "BTFL" else "inav" if v == "INAV" else "")
+PYEOF
+    )
+}
+
 # ── commands ───────────────────────────────────────────────────────────────
 
 # status — show FC port, DFU devices, firmware on disk
@@ -116,10 +143,11 @@ cmd_status() {
 
     echo ""
     echo "=== Firmware on disk ==="
-    if [[ -f "$DEFAULT_FIRMWARE" ]]; then
-        ls -lh "$DEFAULT_FIRMWARE"
+    local fw="${DEFAULT_FIRMWARE:-$(_newest_firmware)}"
+    if [[ -n "$fw" && -f "$fw" ]]; then
+        ls -lh "$fw"
     else
-        echo "  $DEFAULT_FIRMWARE — NOT FOUND (run: make build ELRS_VERSION=4)"
+        echo "  (no *.bin in $HW_DIR/bin/ — set DRONE_FIRMWARE or drop a .bin there)"
     fi
 
     echo ""
@@ -128,17 +156,20 @@ cmd_status() {
     port=$(find_port_raw)
     if [[ -n "$port" ]]; then
         info "FC detected: $port"
+        local v
+        v=$(fc_variant "$port")
+        [[ -n "$v" ]] && info "Firmware: $v"
     else
         echo "  No FC detected on USB"
     fi
 }
 
-# connect — interactive INAV CLI session (screen)
+# connect — interactive CLI session (screen)
 cmd_connect() {
     require_tool screen "pre-installed on macOS"
     local port
     port=$(find_port)
-    [[ -n "$port" ]] || die "No INAV serial port found. Connect FC via USB-C."
+    [[ -n "$port" ]] || die "No FC serial port found. Connect FC via USB-C."
     info "Opening CLI on $port at $BAUD baud"
     info "Exit: Ctrl-A then K  (or Ctrl-A then \\)"
     exec screen "$port" "$BAUD"
@@ -150,19 +181,52 @@ cmd_debug() {
     require_pyserial
     local port
     port=$(find_port)
-    [[ -n "$port" ]] || die "No INAV serial port found. Connect FC via USB-C."
+    [[ -n "$port" ]] || die "No FC serial port found. Connect FC via USB-C."
     info "Sending to $port: $*"
     python3 "$TOOLS_DIR/drone_debug.py" "$port" "$BAUD" "$@"
 }
 
-# dfu — reboot FC into DFU bootloader via CLI 'bl' command
+# gps — diagnose GPS (live fix + config), or analyse a CLI dump with --dump
+cmd_gps() {
+    require_pyserial
+    if [[ "${1:-}" == "--dump" ]]; then
+        [[ -n "${2:-}" ]] || die "Usage: drone gps --dump <cli-dump.txt>"
+        python3 "$TOOLS_DIR/drone_gps.py" --dump "$2"
+        return
+    fi
+    local port
+    port=$(find_port_raw)
+    [[ -n "$port" ]] || die "No FC port found. Connect FC via USB-C (or use: drone gps --dump <file>)."
+    python3 "$TOOLS_DIR/drone_gps.py" "$port" "$BAUD" "$@"
+}
+
+# info — show detected firmware family + version
+cmd_info() {
+    require_pyserial
+    local port
+    port=$(find_port_raw)
+    [[ -n "$port" ]] || die "No FC port found. Connect FC via USB-C."
+    local v
+    v=$(fc_variant "$port")
+    info "Port: $port"
+    info "Firmware: ${v:-unknown}"
+    python3 "$TOOLS_DIR/drone_debug.py" "$port" "$BAUD" "version"
+}
+
+# dfu — reboot FC into DFU bootloader (INAV: 'dfu', Betaflight: 'bl')
 cmd_dfu() {
     require_pyserial
     local port
-    port=$(find_port)
-    [[ -n "$port" ]] || die "No INAV serial port found. Connect FC via USB-C."
-    info "Sending bootloader command to $port"
-    python3 "$TOOLS_DIR/drone_debug.py" "$port" "$BAUD" "dfu"
+    # find_port_raw keeps the FC in MSP mode so fc_variant can detect firmware
+    # before drone_debug switches it to CLI.
+    port=$(find_port_raw)
+    [[ -n "$port" ]] || die "No FC serial port found. Connect FC via USB-C."
+    local v cmd
+    v=$(fc_variant "$port")
+    cmd="dfu"
+    [[ "$v" == "betaflight" ]] && cmd="bl"
+    info "Sending bootloader command '$cmd' to $port (${v:-unknown})"
+    python3 "$TOOLS_DIR/drone_debug.py" "$port" "$BAUD" "$cmd"
     info "Waiting for DFU enumeration (~4s)..."
     sleep 4
     info "DFU devices now:"
@@ -172,7 +236,8 @@ cmd_dfu() {
 # flash [firmware] — flash firmware via dfu-util
 cmd_flash() {
     require_tool dfu-util "brew install dfu-util"
-    local firmware="${1:-$DEFAULT_FIRMWARE}"
+    local firmware="${1:-${DEFAULT_FIRMWARE:-$(_newest_firmware)}}"
+    [[ -n "$firmware" ]] || die "No firmware given and no *.bin in $HW_DIR/bin/. Pass a path or set DRONE_FIRMWARE."
     [[ -f "$firmware" ]] || die "Firmware not found: $firmware"
     info "Firmware: $firmware ($(ls -lh "$firmware" | awk '{print $5}'))"
     echo ""
@@ -362,16 +427,21 @@ cmd_benchmark() {
 
 cmd_help() {
     cat <<'EOF'
-drone — LionBee FC tool
+drone — flight-controller tool (INAV + Betaflight)
 
 SERIAL / CLI
-  status                          Detect FC port, DFU devices, firmware on disk
-  connect                         Open interactive INAV CLI via screen
+  status                          Detect FC port, firmware family, DFU devices, firmware on disk
+  info                            Show detected firmware family + version
+  connect                         Open interactive CLI via screen
   debug <cmd>                     Send one CLI command to FC, print response
 
+GPS
+  gps                             Diagnose GPS: live fix (sats/3D) + config checks
+  gps --dump <cli.txt>            Analyse GPS config from a saved CLI dump (no FC)
+
 FLASHING
-  dfu                             Reboot FC into DFU bootloader
-  flash [firmware.bin]            Flash via dfu-util (default: bin/*.bin)
+  dfu                             Reboot FC into DFU bootloader (INAV 'dfu' / Betaflight 'bl')
+  flash [firmware.bin]            Flash via dfu-util (default: newest bin/*.bin or $DRONE_FIRMWARE)
   restore                         Re-apply UID + rate_index after reflash
   mmix-restore                    Re-apply LionBee V2 motor mixer after 'defaults'
 
@@ -394,6 +464,8 @@ PID ANALYSIS
 
 ENVIRONMENT OVERRIDES
   DRONE_FC_PORT=<dev>             Force FC serial port
+  DRONE_FIRMWARE=<path>           Firmware image for 'flash' (default: newest bin/*.bin)
+  DRONE_BIN_DIR=<dir>             Where bin/ lives (default: alongside this script)
   DRONE_BACKPACK_IP=<ip>          Backpack IP (default: 10.0.0.1)
 
 REQUIREMENTS
@@ -405,7 +477,10 @@ REQUIREMENTS
 
 EXAMPLES
   drone status
+  drone info
   drone connect
+  drone gps
+  drone gps --dump BTFL_cli_dump.txt
   drone debug "version"
   drone debug "elrs_mavlink"
   drone dfu && drone flash
@@ -441,8 +516,10 @@ cmd_test() {
 cmd="$1"; shift
 case "$cmd" in
     status)       cmd_status         "$@" ;;
+    info)         cmd_info           "$@" ;;
     connect)      cmd_connect        "$@" ;;
     debug)        cmd_debug          "$@" ;;
+    gps)          cmd_gps            "$@" ;;
     dfu)          cmd_dfu            "$@" ;;
     flash)        cmd_flash          "$@" ;;
     restore)      cmd_restore        "$@" ;;
