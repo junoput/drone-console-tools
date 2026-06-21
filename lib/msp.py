@@ -9,8 +9,13 @@ import struct
 import time
 
 # ── MSP command IDs ──────────────────────────────────────────────────────────
-MSP_PROTOCOL_VERSION  = 1
+MSP_PROTOCOL_VERSION  = 1   # also MSP_API_VERSION on Betaflight/Cleanflight
+MSP_FC_VARIANT        = 2   # 4 ASCII chars: "INAV", "BTFL", "CLFL", ...
+MSP_FC_VERSION        = 3   # 3 bytes: major, minor, patch
 MSP_IDENT             = 100
+MSP_STATUS            = 101
+MSP_RAW_GPS           = 106
+MSP_COMP_GPS          = 107
 MSP_DATAFLASH_SUMMARY = 70
 MSP_DATAFLASH_READ    = 71
 MSP_DATAFLASH_ERASE   = 72
@@ -120,3 +125,64 @@ def probe_msp(ser: "serial.Serial", timeout: float = 1.0) -> bool:
         else:
             time.sleep(0.01)
     return False
+
+
+# ── High-level query helpers ─────────────────────────────────────────────────
+def msp_query(
+    ser: "serial.Serial",
+    cmd: int,
+    payload: bytes = b"",
+    timeout: float = 1.5,
+) -> bytes:
+    """Send one MSP v1 request, return the response payload for `cmd`.
+
+    Raises TimeoutError if no matching frame arrives. Works for both INAV and
+    Betaflight — the MSP transport is identical across firmwares.
+    """
+    ser.reset_input_buffer()
+    ser.write(msp_request(cmd, payload))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            rcmd, resp = read_msp_response(ser, timeout=deadline - time.monotonic())
+        except TimeoutError:
+            break
+        if rcmd == cmd:
+            return resp
+    raise TimeoutError(f"No MSP response for cmd {cmd} within {timeout:.1f}s")
+
+
+def detect_variant(ser: "serial.Serial", timeout: float = 1.5) -> str:
+    """Return the firmware variant identifier via MSP_FC_VARIANT.
+
+    Typical values: "INAV", "BTFL" (Betaflight), "CLFL" (Cleanflight),
+    "EMUF" (EmuFlight). Returns "" if the FC does not answer.
+    """
+    try:
+        resp = msp_query(ser, MSP_FC_VARIANT, timeout=timeout)
+    except TimeoutError:
+        return ""
+    return resp[:4].decode("ascii", errors="replace").strip()
+
+
+def parse_raw_gps(payload: bytes) -> dict:
+    """Decode an MSP_RAW_GPS payload (INAV and Betaflight share this layout).
+
+    Layout: u8 fix, u8 numSat, i32 lat(1e7), i32 lon(1e7), u16 alt(m),
+    u16 groundSpeed(cm/s), u16 groundCourse(0.1deg), [u16 hdop/pdop].
+    """
+    if len(payload) < 16:
+        raise ValueError(f"MSP_RAW_GPS payload too short: {len(payload)} bytes")
+    fix, num_sat = payload[0], payload[1]
+    lat, lon, alt, speed, course = struct.unpack_from("<iiHHH", payload, 2)
+    hdop = struct.unpack_from("<H", payload, 16)[0] if len(payload) >= 18 else None
+    return {
+        "fix": fix,                       # 0=none, 1=2D, 2=3D (INAV); 0/1 (BF)
+        "num_sat": num_sat,
+        "lat": lat / 1e7,
+        "lon": lon / 1e7,
+        "alt_m": alt,
+        "speed_cms": speed,
+        "course_deg": course / 10.0,
+        "hdop": (hdop / 100.0) if hdop is not None else None,
+    }

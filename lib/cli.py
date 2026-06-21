@@ -1,30 +1,40 @@
-"""cli.py — INAV CLI session context manager.
+"""cli.py — flight-controller CLI session context manager.
+
+Works with any firmware that exposes the MSP/CLI plumbing — INAV and
+Betaflight both use the same '#' prompt and `get`/`set`/`save` grammar.
 
 Usage:
-    from lib.cli import InavCLI
+    from lib.cli import FCCli
 
-    with InavCLI(port) as cli:
+    with FCCli(port) as cli:
         print(cli.send("version"))
         uid_a = cli.get("expresslrs_uid_a")
 
-InavCLI opens the serial port, enters CLI mode (sends '#'), and on __exit__
+FCCli opens the serial port, enters CLI mode (sends '#'), and on __exit__
 sends 'exit' so MSP/Configurator can reconnect cleanly.  Reboot commands
-(save, dfu, defaults) are detected and the exit is skipped since the FC
+(save, dfu, bl, defaults) are detected and the exit is skipped since the FC
 disconnects on its own.
 """
 import time
 
 from .serial_utils import BAUD, PROMPT, enter_cli, send_cli_cmd, wait_for_prompt
 
-_REBOOT_CMDS = frozenset({"save", "dfu", "defaults", "exit"})
+# Commands that drop the USB link: INAV reboots on CLI exit, both firmwares
+# reboot on save/defaults, and the bootloader commands (dfu=INAV, bl=Betaflight)
+# disconnect immediately.
+_REBOOT_CMDS = frozenset({"save", "dfu", "bl", "defaults", "exit"})
 
 
-class InavCLIError(RuntimeError):
+class FCCliError(RuntimeError):
     pass
 
 
-class InavCLI:
-    """Context manager for an INAV CLI serial session.
+# Back-compat alias — earlier code/tests imported InavCLIError.
+InavCLIError = FCCliError
+
+
+class FCCli:
+    """Context manager for a flight-controller CLI serial session.
 
     Parameters
     ----------
@@ -43,25 +53,25 @@ class InavCLI:
         self._ser         = None
         self._in_cli      = False
 
-    def __enter__(self) -> "InavCLI":
+    def __enter__(self) -> "FCCli":
         try:
             import serial
         except ImportError:
-            raise InavCLIError("pyserial not installed — run: pip3 install pyserial")
+            raise FCCliError("pyserial not installed — run: pip3 install pyserial")
 
         try:
             self._ser = serial.Serial(self.port, self.baud, timeout=0.1,
                                       dsrdtr=False, rtscts=False)
         except serial.SerialException as e:
-            raise InavCLIError(f"Cannot open {self.port}: {e}") from e
+            raise FCCliError(f"Cannot open {self.port}: {e}") from e
 
         time.sleep(0.3)
         self._in_cli = enter_cli(self._ser)
         if not self._in_cli:
             self._ser.close()
-            raise InavCLIError(
+            raise FCCliError(
                 f"No CLI prompt from {self.port}.  "
-                "Check: FC connected, INAV Configurator closed."
+                "Check: FC connected, Configurator closed."
             )
         return self
 
@@ -107,25 +117,42 @@ class InavCLI:
         return response
 
     def get(self, param: str) -> str:
-        """Return the value of a single INAV CLI parameter (get <param>).
+        """Return the value of a single CLI parameter (get <param>).
 
-        Returns the raw value string, e.g. '115200' or 'EXPRESSLRS'.
-        Raises InavCLIError if the parameter is not found.
+        Returns the raw value string, e.g. '115200' or 'UBLOX'.
+        Raises FCCliError if the parameter is not found.
         """
         out = self.send(f"get {param}")
-        # INAV CLI format: "<param> = <value>\n..."
+        # CLI format: "<param> = <value>\n..."
         for line in out.splitlines():
             line = line.strip()
             if line.lower().startswith(param.lower()):
                 parts = line.split("=", 1)
                 if len(parts) == 2:
                     return parts[1].strip()
-        raise InavCLIError(f"Parameter '{param}' not found in CLI output:\n{out}")
+        raise FCCliError(f"Parameter '{param}' not found in CLI output:\n{out}")
 
     def set(self, param: str, value: str) -> str:
         """Set a single CLI parameter and return the FC response."""
         return self.send(f"set {param}={value}")
 
     def version(self) -> str:
-        """Return the INAV version string."""
+        """Return the firmware version string (INAV or Betaflight)."""
         return self.send("version")
+
+    def variant(self) -> str:
+        """Return the firmware family, lower-case: 'inav', 'betaflight', or ''.
+
+        Parsed from the `version` banner, which both firmwares print, e.g.
+        '# INAV 9.0.0 ...' or '# Betaflight / STM32F7X2 (S7X2) 4.5.2 ...'.
+        """
+        banner = self.version().lower()
+        if "betaflight" in banner:
+            return "betaflight"
+        if "inav" in banner:
+            return "inav"
+        return ""
+
+
+# Back-compat alias — earlier code/tests imported InavCLI.
+InavCLI = FCCli
