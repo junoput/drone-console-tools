@@ -11,7 +11,7 @@ _TOOLS_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__f
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
-from drone_gps import ERR, OK, analyze_config, parse_config
+from drone_gps import ERR, OK, analyze_config, parse_config, parse_status_gps
 
 # Betaflight dump excerpt: GPS on UART5 (serial id 4, mask 2) @ 115200.
 BF_OK = """
@@ -72,3 +72,28 @@ def test_feature_last_occurrence_wins():
 def test_comments_stripped():
     cfg = parse_config("serial 4 2 115200 115200 0 115200  # GPS on UART5\n")
     assert cfg["gps_serials"] == [{"id": 4, "baud": 115200}]
+
+
+def test_runtime_feature_enabled_line():
+    # `feature` (no args) prints "Enabled: ..." not "feature GPS" lines.
+    on = "Enabled: RX_SERIAL GPS TELEMETRY LED_STRIP OSD AIRMODE\n"
+    off = "Enabled: RX_SERIAL TELEMETRY LED_STRIP OSD AIRMODE\n"
+    assert parse_config(on)["feature_gps"] is True
+    assert parse_config(off)["feature_gps"] is False
+
+
+def test_status_gps_not_connected():
+    line = "GPS: NOT CONNECTED, UART5 57600 (set to 115200), NOT CONFIGURED, version =  unknown"
+    st = parse_status_gps(f"MCU F722\n{line}\nArming disable flags: CLI\n")
+    assert st is not None
+    assert st["connected"] is False
+
+
+def test_status_gps_connected():
+    line = "GPS: CONNECTED, UART5 115200, CONFIGURED, version = 30"
+    st = parse_status_gps(line)
+    assert st["connected"] is True
+
+
+def test_status_gps_absent():
+    assert parse_status_gps("MCU F722\nno gps here\n") is None

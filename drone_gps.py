@@ -54,6 +54,12 @@ def parse_config(text: str) -> dict:
             feature_gps = (m.group(1) != "-")
             continue
 
+        # "Enabled: RX_SERIAL GPS TELEMETRY ..." — runtime `feature` output
+        m = re.match(r"^enabled:\s*(.*)$", line, re.I)
+        if m:
+            feature_gps = "GPS" in m.group(1).split()
+            continue
+
         # serial <id> <funcmask> <msp> <gps> <telem> <bbox>
         m = re.match(r"^serial\s+(\d+)\s+(\d+)\s+\d+\s+(\d+)", line)
         if m:
@@ -116,6 +122,26 @@ def analyze_config(cfg: dict) -> list[tuple[str, str]]:
     return out
 
 
+def parse_status_gps(text: str) -> dict | None:
+    """Extract the GPS line from CLI `status` output, or None if absent.
+
+    Betaflight prints e.g.:
+        GPS: NOT CONNECTED, UART5 57600 (set to 115200), NOT CONFIGURED, ...
+        GPS: CONNECTED, UART5 115200, CONFIGURED, version = ...
+    'connected' tells module-is-talking apart from module-is-silent — which
+    MSP_RAW_GPS satellite count alone cannot.
+    """
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.upper().startswith("GPS:"):
+            body = line[4:].strip()
+            return {
+                "line": line,
+                "connected": not body.upper().startswith("NOT CONNECTED"),
+            }
+    return None
+
+
 # ── live MSP/CLI path ─────────────────────────────────────────────────────────
 
 def _fmt_findings(findings: list[tuple[str, str]]) -> None:
@@ -160,8 +186,9 @@ def live(port: str, baud: int, watch: int) -> int:
 
     ser.close()
 
-    # ── config via CLI ──
+    # ── config + link state via CLI ──
     print("\nGPS config:")
+    status = None
     try:
         with FCCli(port, baud) as cli:
             text = cli.send("feature") + "\n"
@@ -172,30 +199,38 @@ def live(port: str, baud: int, watch: int) -> int:
                     text += f"set {p} = {cli.get(p)}\n"
                 except FCCliError:
                     pass
+            status = parse_status_gps(cli.send("status"))
         cfg = parse_config(text)
         _fmt_findings(analyze_config(cfg))
+        if status:
+            lvl = OK if status["connected"] else ERR
+            _fmt_findings([(lvl, status["line"])])
     except FCCliError as e:
         print(f"  (CLI unavailable: {e})")
 
     # ── verdict ──
     print("\nVerdict:")
-    if got_any and last and last["num_sat"] > 0:
+    if status and not status["connected"]:
+        print("  GPS module is NOT communicating with the FC (status: NOT "
+              "CONNECTED, no UBLOX version). This is a hardware/wiring fault, "
+              "not config:\n"
+              "    - swap GPS TX<->RX at the FC pads (most common)\n"
+              "    - confirm 5V + GND to the module (PWR LED on)\n"
+              "    - confirm the GPS is wired to the UART assigned above\n"
+              "    - check solder joints / connector for a broken line")
+    elif got_any and last and last["num_sat"] > 0:
         print(f"  GPS is talking — {last['num_sat']} sats, "
               f"{'3D fix' if last['fix'] >= 2 else 'no 3D fix yet'}.")
         if last["fix"] < 2:
             print("  Need >=5-6 sats for a 3D fix. Give it clear sky view and "
                   "30-60s (cold start ~29s).")
-    elif got_any:
-        print("  FC sees the GPS port but 0 satellites — almost always wiring or "
-              "sky view:\n"
-              "    - swap GPS TX<->RX (most common)\n"
-              "    - confirm 5V + GND to the module (PWR LED on)\n"
-              "    - antenna facing up, away from VTX/motors, outdoors")
+    elif status and status["connected"]:
+        print("  Module is connected but reports 0 satellites — give it clear "
+              "sky view and 30-60s (cold start ~29s); antenna up, away from "
+              "VTX/motors.")
     else:
-        print("  No MSP_RAW_GPS at all — FC is not receiving GPS data:\n"
-              "    - check feature GPS + UART assignment above\n"
-              "    - verify baud matches the module\n"
-              "    - check the GPS is wired to the UART you assigned")
+        print("  No GPS data — check feature GPS + UART assignment above, and "
+              "that the GPS is wired to the assigned UART.")
     return 0
 
 
