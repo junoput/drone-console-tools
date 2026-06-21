@@ -115,11 +115,12 @@ Run `./drone help` for the full command reference. Summary:
 
 ### GPS
 - `drone gps` — diagnose GPS. Polls `MSP_RAW_GPS` for live fix
-  (satellites, 2D/3D, lat/lon/alt, HDOP), then reads the GPS-relevant config
-  over CLI (feature GPS, which UART has the GPS function + its baud,
-  `gps_provider`, `gps_auto_baud`, `gps_sbas_mode`) and prints a verdict —
-  distinguishing "no data at all" (feature/port/baud) from "port OK but 0
-  sats" (wiring TX↔RX, power, sky view).
+  (satellites, 2D/3D, lat/lon/alt, HDOP), reads the GPS-relevant config over
+  CLI (feature GPS, which UART has the GPS function + its baud,
+  `gps_provider`, `gps_auto_baud`, `gps_sbas_mode`), and parses the `status`
+  GPS line for link state. The verdict separates three cases: module **NOT
+  CONNECTED** / no UBLOX version (wiring TX↔RX, power, solder), module
+  connected but 0 sats (sky view / cold start), and a working fix.
 - `drone gps --dump <cli.txt>` — run the same config audit against a saved
   CLI dump/diff, no FC needed. Example:
   ```
