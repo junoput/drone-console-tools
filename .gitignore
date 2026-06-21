@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# pytest
+.pytest_cache/
+
+# macOS
+.DS_Store
+
+# blackbox_decode binary (download per-platform, see README)
+/blackbox_decode
+
+# firmware + flight logs live in bin/ but aren't tracked
+/bin/*
+!/bin/.gitkeep
+
+# tool output
+*.bbl
+*.bbl.csv
+report/

@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# controller — RadioMaster Pocket TX tool
+#
+# Provides serial access to the RadioMaster Pocket EdgeTX radio via USB.
+# EdgeTX exposes a CLI console at 420000 baud on USB-C.
+#
+# Usage: controller <command> [args]
+#
+# For FC (flight controller) commands, see: drone help
+set -euo pipefail
+
+TOOLS_DIR="$(cd "$(dirname "$0")" && pwd)"
+TX_BAUD=420000
+
+# ── helpers ────────────────────────────────────────────────────────────────
+
+die()  { echo "ERROR: $*" >&2; exit 1; }
+info() { echo "→ $*"; }
+
+TX_PORT="${DRONE_TX_PORT:-}"
+FC_PORT="${DRONE_FC_PORT:-}"
+
+# Probe port for INAV MSP (FC) — used to exclude FC from TX search
+_probe_msp() {
+    local port="$1"
+    python3 - "$port" 115200 <<'PYEOF' 2>/dev/null
+import sys, serial, time
+port, baud = sys.argv[1], int(sys.argv[2])
+try:
+    s = serial.Serial(port, baud, timeout=0.1)
+    s.write(b"$M<\x00\x01\x01")
+    time.sleep(0.35)
+    buf = s.read(s.in_waiting) if s.in_waiting else b""
+    s.close()
+    sys.exit(0 if (b"$M>" in buf or b"$X>" in buf) else 1)
+except Exception:
+    sys.exit(1)
+PYEOF
+}
+
+find_tx_port() {
+    [[ -n "$TX_PORT" ]] && { echo "$TX_PORT"; return; }
+    local ports fc_port
+    ports=$(ls /dev/tty.usbmodem* 2>/dev/null || true)
+    [[ -n "$ports" ]] || { echo ""; return; }
+
+    # Identify FC port so we can skip it
+    fc_port="$FC_PORT"
+    if [[ -z "$fc_port" ]]; then
+        while IFS= read -r p; do
+            if _probe_msp "$p"; then fc_port="$p"; break; fi
+        done <<< "$ports"
+    fi
+
+    while IFS= read -r p; do
+        [[ "$p" != "$fc_port" ]] && { echo "$p"; return; }
+    done <<< "$ports"
+    echo ""
+}
+
+require_tool() {
+    command -v "$1" >/dev/null 2>&1 || die "'$1' not found. Install: $2"
+}
+
+require_pyserial() {
+    require_tool python3 "pre-installed on macOS"
+    python3 -c "import serial" 2>/dev/null \
+        || die "pyserial not installed. Run: pip3 install pyserial"
+}
+
+# ── commands ───────────────────────────────────────────────────────────────
+
+# status — show detected TX and FC ports
+cmd_status() {
+    echo "=== USB serial ports ==="
+    local ports
+    ports=$(ls /dev/tty.usbmodem* 2>/dev/null || true)
+    if [[ -n "$ports" ]]; then
+        echo "$ports"
+    else
+        echo "  (none)"
+    fi
+
+    echo ""
+    echo "=== TX probe ==="
+    local txport
+    txport=$(find_tx_port)
+    if [[ -n "$txport" ]]; then
+        info "TX detected: $txport (baud: $TX_BAUD)"
+    else
+        echo "  No TX detected. Connect RadioMaster via USB-C."
+    fi
+}
+
+# connect — open interactive EdgeTX console session (screen)
+cmd_connect() {
+    require_tool screen "pre-installed on macOS"
+    local port
+    port=$(find_tx_port)
+    [[ -n "$port" ]] \
+        || die "No TX serial port found. Connect RadioMaster via USB-C (set DRONE_TX_PORT=... to override)."
+    info "Opening EdgeTX console on $port at $TX_BAUD baud"
+    info "Exit: Ctrl-A then K"
+    exec screen "$port" "$TX_BAUD"
+}
+
+# cmd <command> — send one EdgeTX CLI command and print response
+cmd_cmd() {
+    [[ $# -ge 1 ]] || die "Usage: controller cmd <command>"
+    require_pyserial
+    local port
+    port=$(find_tx_port)
+    [[ -n "$port" ]] || die "No TX serial port found."
+    local tx_cmd="$*"
+    info "TX cmd on $port: $tx_cmd"
+    python3 - "$port" "$TX_BAUD" "$tx_cmd" <<'PYEOF'
+import sys, serial, time
+port = sys.argv[1]
+baud = int(sys.argv[2])
+cmd  = sys.argv[3]
+try:
+    s = serial.Serial(port, baud, timeout=0.5)
+    time.sleep(0.3)
+    s.reset_input_buffer()
+    s.write((cmd + '\r\n').encode())
+    time.sleep(0.6)
+    out = s.read(2048).decode(errors='replace').strip()
+    s.close()
+    print(out)
+except serial.SerialException as e:
+    print(f"ERROR: {e}", file=__import__('sys').stderr)
+    raise SystemExit(1)
+PYEOF
+}
+
+# version — print EdgeTX firmware version
+cmd_version() {
+    cmd_cmd "version"
+}
+
+# logs — list model logs on TX SD card (EdgeTX 'ls LOGS' command)
+cmd_logs() {
+    cmd_cmd "ls LOGS"
+}
+
+# model — print active model name
+cmd_model() {
+    cmd_cmd "model"
+}
+
+# help — show usage
+cmd_help() {
+    cat <<'EOF'
+controller — RadioMaster Pocket TX tool
+
+COMMANDS
+  status              Detect TX serial port (excludes FC if both connected)
+  connect             Open interactive EdgeTX console via screen (420000 baud)
+  cmd <command>       Send one EdgeTX CLI command and print response
+  version             Print EdgeTX firmware version
+  model               Print active model name
+  logs                List LOGS directory on TX SD card
+
+ENVIRONMENT OVERRIDES
+  DRONE_TX_PORT=<dev>     Force TX serial port
+  DRONE_FC_PORT=<dev>     Force FC port (used to exclude it from TX search)
+
+REQUIREMENTS
+  screen      pre-installed on macOS
+  python3     pre-installed on macOS
+  pyserial    pip3 install pyserial
+
+EXAMPLES
+  controller status
+  controller connect
+  controller version
+  controller model
+  controller cmd "ls /"
+  DRONE_TX_PORT=/dev/tty.usbmodem123 controller connect
+
+SEE ALSO
+  drone help    FC (flight controller) commands
+EOF
+}
+
+# ── dispatch ───────────────────────────────────────────────────────────────
+
+[[ $# -ge 1 ]] || { cmd_help; exit 0; }
+
+cmd="$1"; shift
+case "$cmd" in
+    status)     cmd_status    "$@" ;;
+    connect)    cmd_connect   "$@" ;;
+    cmd)        cmd_cmd       "$@" ;;
+    version)    cmd_version   "$@" ;;
+    model)      cmd_model     "$@" ;;
+    logs)       cmd_logs      "$@" ;;
+    help|-h|--help) cmd_help ;;
+    *) die "Unknown command: $cmd. Run 'controller help'." ;;
+esac

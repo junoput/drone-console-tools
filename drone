@@ -1,0 +1,458 @@
+#!/usr/bin/env bash
+# drone — LionBee FC (flight controller) tool
+#
+# Provides serial CLI access, flashing, MAVLink sniffing, blackbox
+# download, PID analysis, and ELRS ring benchmark for the LionBee V2 FC.
+#
+# Usage: drone <command> [args]
+#
+# For RadioMaster TX commands, see: controller help
+set -euo pipefail
+
+TOOLS_DIR="$(cd "$(dirname "$0")" && pwd)"
+# bin/ (firmware + blackbox logs) lives at the repo root, alongside this script.
+# Override with DRONE_BIN_DIR if you keep firmware elsewhere.
+HW_DIR="${DRONE_BIN_DIR:-$TOOLS_DIR}"
+DEFAULT_FIRMWARE="$HW_DIR/bin/inav_9.0.1_LIONBEE_V2_REVB_ELRS4.bin"
+BAUD=115200
+
+# ── helpers ────────────────────────────────────────────────────────────────
+
+die()  { echo "ERROR: $*" >&2; exit 1; }
+info() { echo "→ $*"; }
+
+FC_PORT="${DRONE_FC_PORT:-}"
+BACKPACK_IP="${DRONE_BACKPACK_IP:-10.0.0.1}"
+
+# Probe port for MSP response — safe (does NOT enter CLI)
+_probe_msp() {
+    local port="$1"
+    python3 - "$port" "$BAUD" <<'PYEOF' 2>/dev/null
+import sys, serial, time
+port, baud = sys.argv[1], int(sys.argv[2])
+try:
+    s = serial.Serial(port, baud, timeout=0.1)
+    s.write(b"$M<\x00\x01\x01")
+    time.sleep(0.35)
+    buf = s.read(s.in_waiting) if s.in_waiting else b""
+    s.close()
+    sys.exit(0 if (b"$M>" in buf or b"$X>" in buf) else 1)
+except Exception:
+    sys.exit(1)
+PYEOF
+}
+
+# Probe port for INAV CLI prompt
+_probe_inav() {
+    local port="$1"
+    python3 - "$port" "$BAUD" <<'PYEOF' 2>/dev/null
+import sys, serial, time
+port, baud = sys.argv[1], int(sys.argv[2])
+try:
+    s = serial.Serial(port, baud, timeout=0.2)
+    s.write(b"#\r\n")
+    time.sleep(0.35)
+    buf = s.read(s.in_waiting) if s.in_waiting else b""
+    s.close()
+    sys.exit(0 if b"# " in buf else 1)
+except Exception:
+    sys.exit(1)
+PYEOF
+}
+
+find_port() {
+    [[ -n "$FC_PORT" ]] && { echo "$FC_PORT"; return; }
+    local ports
+    ports=$(ls /dev/tty.usbmodem* 2>/dev/null || true)
+    [[ -n "$ports" ]] || { echo ""; return; }
+    while IFS= read -r p; do
+        _probe_inav "$p" && { echo "$p"; return; }
+    done <<< "$ports"
+    echo "$ports" | head -1
+}
+
+# MSP-mode probe — picks FC without disturbing CLI state
+find_port_raw() {
+    [[ -n "$FC_PORT" ]] && { echo "$FC_PORT"; return; }
+    local ports
+    ports=$(ls /dev/tty.usbmodem* 2>/dev/null || true)
+    [[ -n "$ports" ]] || { echo ""; return; }
+    while IFS= read -r p; do
+        _probe_msp "$p" && { echo "$p"; return; }
+    done <<< "$ports"
+    while IFS= read -r p; do
+        _probe_inav "$p" && { echo "$p"; return; }
+    done <<< "$ports"
+    echo "$ports" | head -1
+}
+
+require_tool() {
+    command -v "$1" >/dev/null 2>&1 || die "'$1' not found. Install: $2"
+}
+
+require_pyserial() {
+    require_tool python3 "pre-installed on macOS"
+    python3 -c "import serial" 2>/dev/null \
+        || die "pyserial not installed. Run: pip3 install pyserial"
+}
+
+# ── commands ───────────────────────────────────────────────────────────────
+
+# status — show FC port, DFU devices, firmware on disk
+cmd_status() {
+    echo "=== USB serial ports ==="
+    local ports
+    ports=$(ls /dev/tty.usbmodem* 2>/dev/null || true)
+    if [[ -n "$ports" ]]; then
+        echo "$ports"
+    else
+        echo "  (none)"
+    fi
+
+    echo ""
+    echo "=== DFU devices ==="
+    require_tool dfu-util "brew install dfu-util"
+    dfu-util --list 2>&1 | grep -E "Found|No DFU" || true
+
+    echo ""
+    echo "=== Firmware on disk ==="
+    if [[ -f "$DEFAULT_FIRMWARE" ]]; then
+        ls -lh "$DEFAULT_FIRMWARE"
+    else
+        echo "  $DEFAULT_FIRMWARE — NOT FOUND (run: make build ELRS_VERSION=4)"
+    fi
+
+    echo ""
+    echo "=== FC probe ==="
+    local port
+    port=$(find_port_raw)
+    if [[ -n "$port" ]]; then
+        info "FC detected: $port"
+    else
+        echo "  No FC detected on USB"
+    fi
+}
+
+# connect — interactive INAV CLI session (screen)
+cmd_connect() {
+    require_tool screen "pre-installed on macOS"
+    local port
+    port=$(find_port)
+    [[ -n "$port" ]] || die "No INAV serial port found. Connect FC via USB-C."
+    info "Opening CLI on $port at $BAUD baud"
+    info "Exit: Ctrl-A then K  (or Ctrl-A then \\)"
+    exec screen "$port" "$BAUD"
+}
+
+# debug <cli-command> — send one CLI command, print response
+cmd_debug() {
+    [[ $# -ge 1 ]] || die "Usage: drone debug <cli-command>"
+    require_pyserial
+    local port
+    port=$(find_port)
+    [[ -n "$port" ]] || die "No INAV serial port found. Connect FC via USB-C."
+    info "Sending to $port: $*"
+    python3 "$TOOLS_DIR/drone_debug.py" "$port" "$BAUD" "$@"
+}
+
+# dfu — reboot FC into DFU bootloader via CLI 'bl' command
+cmd_dfu() {
+    require_pyserial
+    local port
+    port=$(find_port)
+    [[ -n "$port" ]] || die "No INAV serial port found. Connect FC via USB-C."
+    info "Sending bootloader command to $port"
+    python3 "$TOOLS_DIR/drone_debug.py" "$port" "$BAUD" "dfu"
+    info "Waiting for DFU enumeration (~4s)..."
+    sleep 4
+    info "DFU devices now:"
+    dfu-util --list 2>&1 | grep -E "Found|No DFU" || true
+}
+
+# flash [firmware] — flash firmware via dfu-util
+cmd_flash() {
+    require_tool dfu-util "brew install dfu-util"
+    local firmware="${1:-$DEFAULT_FIRMWARE}"
+    [[ -f "$firmware" ]] || die "Firmware not found: $firmware"
+    info "Firmware: $firmware ($(ls -lh "$firmware" | awk '{print $5}'))"
+    echo ""
+    echo "=== DFU devices ==="
+    dfu-util --list 2>&1
+    echo ""
+    local dfu_count
+    dfu_count=$(dfu-util --list 2>&1 | grep -c "Found DFU" || true)
+    [[ "$dfu_count" -gt 0 ]] \
+        || die "No DFU device found. Run 'drone dfu' first, or hold BOOT + apply power."
+    info "Flashing → 0x08000000"
+    dfu-util -a 0 -s 0x08000000:leave -D "$firmware"
+    info "Flash complete. FC will reboot."
+}
+
+# restore — re-apply UID + rate_index after reflash (EEPROM wiped on flash)
+cmd_restore() {
+    require_pyserial
+    local port
+    port=$(find_port)
+    [[ -n "$port" ]] || die "No FC port found. Connect FC via USB-C."
+    info "Restoring UID + rate_index on $port"
+    python3 - "$port" "$BAUD" <<'PYEOF'
+import sys, serial, time
+PROMPT = b"# "
+
+def drain(s, t=4.0):
+    buf = b""; dl = time.monotonic() + t
+    while time.monotonic() < dl:
+        buf += s.read(s.in_waiting or 1)
+        if PROMPT in buf: break
+    return buf
+
+cmds = [
+    "set expresslrs_uid_a=248",
+    "set expresslrs_uid_b=179",
+    "set expresslrs_uid_c=183",
+    "set expresslrs_uid_d=117",
+    "set expresslrs_uid_e=103",
+    "set expresslrs_uid_f=72",
+    "set expresslrs_rate_index=3",
+    "aux 0 0 0 1800 2100",    # ARM: AUX1 (CH5) high
+    "aux 1 19 3 1800 2100",   # NAV WP: AUX4 (CH8) high
+    "save",
+]
+
+port, baud = sys.argv[1], int(sys.argv[2])
+s = serial.Serial(port, baud, timeout=0.1, dsrdtr=False, rtscts=False)
+time.sleep(0.3)
+s.write(b"#\r\n"); drain(s, 3)
+for c in cmds:
+    time.sleep(0.05)
+    s.write((c + "\r\n").encode())
+    try:
+        out = drain(s).decode(errors="replace").strip().splitlines()
+        print(f"  {c} → {out[-1] if out else '(ok)'}")
+    except serial.SerialException:
+        print(f"  {c} → [FC rebooting]")
+        break
+s.close()
+PYEOF
+}
+
+# mmix-restore — re-apply LionBee V2 motor mixer (run after 'defaults')
+cmd_mmix_restore() {
+    require_pyserial
+    local port
+    port=$(find_port)
+    [[ -n "$port" ]] || die "No FC port found."
+    info "Restoring LionBee V2 motor mixer on $port"
+    python3 - "$port" "$BAUD" <<'PYEOF'
+import sys, serial, time
+
+def wp(s, t=2.0):
+    buf = b""; d = time.monotonic() + t
+    while time.monotonic() < d:
+        c = s.read(512)
+        if c: buf += c
+        if buf.rstrip().endswith(b"# "): break
+    return buf
+
+PORT, BAUD = sys.argv[1], int(sys.argv[2])
+s = serial.Serial(PORT, BAUD, timeout=0.1)
+time.sleep(0.5)
+s.write(b"#\r\n"); wp(s)
+
+cmds = [
+    "mmix reset",
+    "mmix 0  1.0 -1.0  1.0  1.0",
+    "mmix 1  1.0 -1.0 -1.0 -1.0",
+    "mmix 2  1.0  1.0  1.0 -1.0",
+    "mmix 3  1.0  1.0 -1.0  1.0",
+    "save",
+]
+for cmd in cmds:
+    s.write((cmd + "\r\n").encode())
+    try: r = wp(s)
+    except (serial.SerialException, OSError): r = b""
+    lines = [l.strip() for l in r.decode(errors='replace').splitlines()
+             if l.strip() and l.strip() != "#"]
+    print(f"  {cmd}: {lines[0][:60] if lines else '(ok)'}")
+    if cmd == "save":
+        print("Saved. FC rebooting.")
+        break
+s.close()
+PYEOF
+}
+
+# mavlink [--ip X] [--port N] — sniff MAVLink UDP stream from WiFi backpack
+cmd_mavlink() {
+    require_tool python3 "pre-installed on macOS"
+    info "Starting MAVLink sniffer on UDP 14550"
+    info "Ensure WiFi backpack is connected and FC is streaming"
+    exec python3 "$TOOLS_DIR/mavlink_test.py" "$@"
+}
+
+# backpack [status|set-ports|watch] — interact with ELRS WiFi backpack HTTP API
+cmd_backpack() {
+    local sub="${1:-status}"
+    shift || true
+
+    case "$sub" in
+    status)
+        echo "=== Backpack: $BACKPACK_IP ==="
+        local cfg mav
+        cfg=$(curl -s --max-time 3 "http://$BACKPACK_IP/config" 2>/dev/null || echo '{}')
+        mav=$(curl -s --max-time 3 "http://$BACKPACK_IP/mavlink" 2>/dev/null || echo '{}')
+        echo "Config:  $cfg"
+        echo "MAVLink: $mav"
+        ;;
+    set-ports)
+        local send="${1:-14550}" listen="${2:-14555}"
+        info "Setting MAVLink ports: send=$send listen=$listen"
+        curl -s -X POST "http://$BACKPACK_IP/setmavlink" \
+            -d "send=${send}&listen=${listen}" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            | grep -o 'MavLink Settings.*\.'
+        sleep 1
+        curl -s "http://$BACKPACK_IP/mavlink"
+        ;;
+    watch)
+        info "Watching backpack MAVLink counters every 3s (Ctrl-C to stop)"
+        while true; do
+            local ts mav
+            ts=$(date +%T)
+            mav=$(curl -s --max-time 2 "http://$BACKPACK_IP/mavlink" 2>/dev/null || echo 'unreachable')
+            echo "[$ts] $mav"
+            sleep 3
+        done
+        ;;
+    *)
+        die "Unknown backpack sub-command: $sub (status|set-ports|watch)"
+        ;;
+    esac
+}
+
+# blackbox [info|download|erase|plot] — SPI flash blackbox operations via MSP
+cmd_blackbox() {
+    require_pyserial
+    local sub="${1:-info}"
+    shift || true
+    local port
+    port=$(find_port_raw)
+    [[ -n "$port" ]] || die "No FC port found. Connect FC via USB-C."
+    python3 "$TOOLS_DIR/drone_blackbox.py" "$port" "$sub" "$@"
+}
+
+# pid [file.bbl|file.csv] — analyze PID tuning from blackbox log
+cmd_pid() {
+    require_tool python3 "pre-installed on macOS"
+    local file="${1:-}"
+    if [[ -z "$file" ]]; then
+        file=$(ls -t "$HW_DIR/bin/"*.bbl 2>/dev/null | head -1 || true)
+        [[ -n "$file" ]] || die "No .bbl file in bin/. Run: drone blackbox download"
+        info "Analyzing latest log: $file"
+    fi
+    [[ -f "$file" ]] || die "File not found: $file"
+    python3 "$TOOLS_DIR/drone_pid.py" "$@"
+}
+
+# benchmark [--interval N] — ELRS ring drain throughput benchmark
+cmd_benchmark() {
+    require_pyserial
+    info "Running ELRS ring benchmark (requires DEBUG_INST firmware)"
+    python3 "$TOOLS_DIR/benchmark_ring.py" "$@"
+}
+
+cmd_help() {
+    cat <<'EOF'
+drone — LionBee FC tool
+
+SERIAL / CLI
+  status                          Detect FC port, DFU devices, firmware on disk
+  connect                         Open interactive INAV CLI via screen
+  debug <cmd>                     Send one CLI command to FC, print response
+
+FLASHING
+  dfu                             Reboot FC into DFU bootloader
+  flash [firmware.bin]            Flash via dfu-util (default: bin/*.bin)
+  restore                         Re-apply UID + rate_index after reflash
+  mmix-restore                    Re-apply LionBee V2 motor mixer after 'defaults'
+
+TELEMETRY / MAVLINK
+  mavlink [--ip X] [--port N]     Sniff MAVLink UDP from WiFi backpack (default: :14550)
+  backpack status                 Show backpack config + MAVLink state
+  backpack set-ports [send] [rx]  Set MAVLink UDP ports (default 14550/14555)
+  backpack watch                  Poll backpack MAVLink counters every 3s
+  benchmark [--interval N]        ELRS ring drain benchmark (needs DEBUG_INST firmware)
+
+BLACKBOX
+  blackbox info                   Show flash usage (via MSP)
+  blackbox erase                  Erase SPI flash (~10-30s for 8MB)
+  blackbox download [out.bbl]     Download log from SPI flash
+  blackbox plot [file.bbl]        Download + decode + plot PID traces
+
+PID ANALYSIS
+  pid [file.bbl|file.csv]         Analyze PID tuning (default: latest bin/*.bbl)
+  pid <file> --index N            Analyze specific log within multi-log BBL
+
+ENVIRONMENT OVERRIDES
+  DRONE_FC_PORT=<dev>             Force FC serial port
+  DRONE_BACKPACK_IP=<ip>          Backpack IP (default: 10.0.0.1)
+
+REQUIREMENTS
+  dfu-util       brew install dfu-util
+  screen         pre-installed on macOS
+  python3        pre-installed on macOS
+  pyserial       pip3 install pyserial
+  matplotlib     pip3 install matplotlib  (for blackbox plot)
+
+EXAMPLES
+  drone status
+  drone connect
+  drone debug "version"
+  drone debug "elrs_mavlink"
+  drone dfu && drone flash
+  drone restore
+  drone blackbox info
+  drone blackbox download flight1.bbl
+  drone mavlink
+  drone backpack watch
+  drone benchmark --interval 30
+  DRONE_FC_PORT=/dev/tty.usbmodem0DEB1C7008A31 drone debug "status"
+
+SEE ALSO
+  controller help     RadioMaster TX commands
+  drone test          Run hardware test suite (hardware/tools/tests/)
+EOF
+}
+
+# test [--hardware] [--integration] — run pytest test suite
+cmd_test() {
+    require_tool python3 "pre-installed on macOS"
+    python3 -c "import pytest" 2>/dev/null \
+        || die "pytest not installed. Run: pip3 install pytest"
+    local tests_dir="$TOOLS_DIR/tests"
+    [[ -d "$tests_dir" ]] || die "Tests directory not found: $tests_dir"
+    info "Running test suite in $tests_dir"
+    python3 -m pytest "$tests_dir" -v "$@"
+}
+
+# ── dispatch ───────────────────────────────────────────────────────────────
+
+[[ $# -ge 1 ]] || { cmd_help; exit 0; }
+
+cmd="$1"; shift
+case "$cmd" in
+    status)       cmd_status         "$@" ;;
+    connect)      cmd_connect        "$@" ;;
+    debug)        cmd_debug          "$@" ;;
+    dfu)          cmd_dfu            "$@" ;;
+    flash)        cmd_flash          "$@" ;;
+    restore)      cmd_restore        "$@" ;;
+    mmix-restore) cmd_mmix_restore   "$@" ;;
+    mavlink)      cmd_mavlink        "$@" ;;
+    backpack)     cmd_backpack       "$@" ;;
+    blackbox)     cmd_blackbox       "$@" ;;
+    pid)          cmd_pid            "$@" ;;
+    benchmark)    cmd_benchmark      "$@" ;;
+    test)         cmd_test           "$@" ;;
+    help|-h|--help) cmd_help ;;
+    *) die "Unknown command: $cmd. Run 'drone help'." ;;
+esac
