@@ -200,7 +200,9 @@ directly:
   a verdict.
 - `elrs_rx.py get` — raw `/config` JSON.
 - `elrs_rx.py set-protocol <CRSF|SBUS|MAVLink|...>` — set the RX serial output
-  protocol and verify.
+  protocol (POSTs the config JSON the web UI uses) and verify.
+- `elrs_rx.py reboot` — reboot the RX so a config change takes effect / it
+  leaves WiFi mode.
 
 The serial protocol is the usual cause of "ELRS link is up but the flight
 controller sees no channels (RXLOSS)": Betaflight expects **CRSF**, so a

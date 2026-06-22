@@ -19,7 +19,6 @@ import json
 import os
 import sys
 import urllib.error
-import urllib.parse
 import urllib.request
 
 RX_IP = os.environ.get("DRONE_RX_IP", "10.0.0.1")
@@ -53,9 +52,11 @@ def _get_json(path: str = "/config") -> dict:
     return json.loads(_get(path).decode("utf-8", errors="replace"))
 
 
-def _post(path: str, data: bytes, timeout: float = 5.0) -> tuple[int, str]:
+def _post_json(path: str, obj, timeout: float = 6.0) -> tuple[int, str]:
+    """POST a JSON body — the ELRS web UI saves config this way (not form data)."""
+    data = json.dumps(obj).encode()
     req = urllib.request.Request(_url(path), data=data, method="POST")
-    req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    req.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", errors="replace")
@@ -123,15 +124,16 @@ def cmd_set_protocol(name: str) -> int:
     target = NAME_TO_ID[key]
 
     try:
-        before = _get_json()["config"].get("serial-protocol")
+        cfg = _get_json()["config"]
     except (urllib.error.URLError, OSError, ValueError) as e:
         return _unreachable(e)
+    before = cfg.get("serial-protocol")
 
     print(f"serial-protocol: {PROTOCOLS.get(before, before)} -> "
           f"{PROTOCOLS[target]}")
-    # ELRS /config POST accepts the config field as a form arg.
-    body = urllib.parse.urlencode({"serial-protocol": target}).encode()
-    code, resp = _post("/config", body)
+    # The web UI POSTs the full config object as JSON to /config.
+    cfg["serial-protocol"] = target
+    code, resp = _post_json("/config", cfg)
     print(f"  POST /config -> HTTP {code} {resp.strip()[:80]}")
 
     # verify
@@ -140,13 +142,18 @@ def cmd_set_protocol(name: str) -> int:
     except (urllib.error.URLError, OSError, ValueError) as e:
         return _unreachable(e)
     if after == target:
-        print(f"  OK — now {PROTOCOLS[target]}. Reboot the RX (exit WiFi / "
-              "power-cycle) for it to take effect.")
+        print(f"  OK — now {PROTOCOLS[target]}. Reboot the RX to apply:  "
+              "elrs_rx.py reboot  (or power-cycle / exit WiFi).")
         return 0
-    print(f"  NOT changed (still {PROTOCOLS.get(after, after)}). The web POST "
-          "schema may differ on this build — set it from the ELRS web UI "
-          "'Serial Protocol' dropdown instead.")
+    print(f"  NOT changed (still {PROTOCOLS.get(after, after)}). Set it from "
+          "the ELRS web UI 'Serial Protocol' dropdown instead.")
     return 1
+
+
+def cmd_reboot() -> int:
+    code, resp = _post_json("/reboot", {})
+    print(f"POST /reboot -> HTTP {code} {resp.strip()[:80]}")
+    return 0 if code == 200 else 1
 
 
 def main() -> None:
@@ -156,6 +163,7 @@ def main() -> None:
     sub.add_parser("get", help="raw /config JSON")
     sp = sub.add_parser("set-protocol", help="set RX serial output protocol")
     sp.add_argument("name", help="CRSF, SBUS, MAVLink, ...")
+    sub.add_parser("reboot", help="reboot the RX (apply config / exit WiFi)")
     args = ap.parse_args()
 
     if args.cmd in (None, "status"):
@@ -164,6 +172,8 @@ def main() -> None:
         sys.exit(cmd_get())
     if args.cmd == "set-protocol":
         sys.exit(cmd_set_protocol(args.name))
+    if args.cmd == "reboot":
+        sys.exit(cmd_reboot())
 
 
 if __name__ == "__main__":
