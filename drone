@@ -394,6 +394,14 @@ cmd_backpack() {
     esac
 }
 
+# rx [status|get|options|set-protocol|set-uid|set-bindphrase|backup-target|upload-target|reboot] — ELRS RX WiFi API
+# Talks to the receiver's HTTP config API over WiFi (default 10.0.0.1); put the
+# RX in WiFi mode and join its AP first. Override IP with DRONE_RX_IP.
+cmd_rx() {
+    require_tool python3 "pre-installed on macOS"
+    exec python3 "$TOOLS_DIR/elrs_rx.py" "$@"
+}
+
 # blackbox [info|download|erase|plot] — SPI flash blackbox operations via MSP
 cmd_blackbox() {
     require_pyserial
@@ -445,6 +453,17 @@ FLASHING
   restore                         Re-apply UID + rate_index after reflash
   mmix-restore                    Re-apply LionBee V2 motor mixer after 'defaults'
 
+ELRS RECEIVER (WiFi)
+  rx status                       Decode RX /config (bind, serial protocol, baud)
+  rx get                          Raw RX /config JSON
+  rx set-protocol <name>          Set RX serial output protocol (CRSF, Inverted CRSF, ...)
+  rx options                      Decode /options.json (uid, wifi, flags)
+  rx set-uid <a,b,c,d,e,f>        Set 6-byte bind UID directly
+  rx set-bindphrase <text>        Set bind UID from a binding phrase (MD5)
+  rx backup-target [file]         Download hardware-layout target (/hardware.json)
+  rx upload-target <file>         Upload hardware-layout target, then: rx reboot
+  rx reboot                       Reboot RX (apply config / exit WiFi)
+
 TELEMETRY / MAVLINK
   mavlink [--ip X] [--port N]     Sniff MAVLink UDP from WiFi backpack (default: :14550)
   backpack status                 Show backpack config + MAVLink state
@@ -467,6 +486,7 @@ ENVIRONMENT OVERRIDES
   DRONE_FIRMWARE=<path>           Firmware image for 'flash' (default: newest bin/*.bin)
   DRONE_BIN_DIR=<dir>             Where bin/ lives (default: alongside this script)
   DRONE_BACKPACK_IP=<ip>          Backpack IP (default: 10.0.0.1)
+  DRONE_RX_IP=<ip>                ELRS RX WiFi IP for 'rx' (default: 10.0.0.1)
 
 REQUIREMENTS
   dfu-util       brew install dfu-util
@@ -489,6 +509,9 @@ EXAMPLES
   drone blackbox download flight1.bbl
   drone mavlink
   drone backpack watch
+  drone rx status
+  drone rx backup-target rp3-backup.json
+  drone rx set-protocol "Inverted CRSF" && drone rx reboot
   drone benchmark --interval 30
   DRONE_FC_PORT=/dev/tty.usbmodem0DEB1C7008A31 drone debug "status"
 
@@ -526,6 +549,7 @@ case "$cmd" in
     mmix-restore) cmd_mmix_restore   "$@" ;;
     mavlink)      cmd_mavlink        "$@" ;;
     backpack)     cmd_backpack       "$@" ;;
+    rx)           cmd_rx             "$@" ;;
     blackbox)     cmd_blackbox       "$@" ;;
     pid)          cmd_pid            "$@" ;;
     benchmark)    cmd_benchmark      "$@" ;;
