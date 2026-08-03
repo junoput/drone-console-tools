@@ -92,6 +92,25 @@ def find_fc_port(baud: int = BAUD) -> str:
     return ports[0]
 
 
+def wait_for_fc_port(timeout: float = 15.0, baud: int = BAUD,
+                     poll: float = 0.5) -> str:
+    """Return the FC port, waiting up to `timeout` for it to appear.
+
+    Both firmwares reboot when a CLI session ends, so the port disappears for
+    a couple of seconds after every `drone` command that used the CLI — and
+    after a flash.  Anything that runs back-to-back has to wait that out
+    instead of concluding there is no FC.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        port = find_fc_port(baud)
+        if port:
+            return port
+        if time.monotonic() >= deadline:
+            return ""
+        time.sleep(poll)
+
+
 def find_tx_port(baud: int = BAUD) -> str:
     """Return the TX (RadioMaster) serial port, or empty string.
 

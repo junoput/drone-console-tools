@@ -70,10 +70,23 @@ except Exception:
 PYEOF
 }
 
+# Both firmwares reboot when a CLI session ends, so the port is gone for a
+# couple of seconds after every CLI command — and after a flash. Wait it out
+# instead of reporting no FC. Set DRONE_PORT_WAIT=0 to fail immediately.
+_list_ports() {
+    local waited=0 wait_for="${DRONE_PORT_WAIT:-6}" ports
+    while :; do
+        ports=$(ls /dev/tty.usbmodem* 2>/dev/null || true)
+        [[ -n "$ports" || waited -ge wait_for ]] && { echo "$ports"; return; }
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+
 find_port() {
     [[ -n "$FC_PORT" ]] && { echo "$FC_PORT"; return; }
     local ports
-    ports=$(ls /dev/tty.usbmodem* 2>/dev/null || true)
+    ports=$(_list_ports)
     [[ -n "$ports" ]] || { echo ""; return; }
     while IFS= read -r p; do
         _probe_inav "$p" && { echo "$p"; return; }
@@ -85,7 +98,7 @@ find_port() {
 find_port_raw() {
     [[ -n "$FC_PORT" ]] && { echo "$FC_PORT"; return; }
     local ports
-    ports=$(ls /dev/tty.usbmodem* 2>/dev/null || true)
+    ports=$(_list_ports)
     [[ -n "$ports" ]] || { echo ""; return; }
     while IFS= read -r p; do
         _probe_msp "$p" && { echo "$p"; return; }

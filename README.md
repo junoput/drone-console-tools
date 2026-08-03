@@ -397,8 +397,16 @@ order (ELRS-over-SPI came first, MAVLink-over-ELRS second):
 
 ```
 tests/
-├── conftest.py          # fixtures, --hardware/--integration flags
+├── conftest.py          # fixtures, --hardware/--hardware-write/--network/--integration flags
 ├── pytest.ini
+├── cli/                  # CLI response reading + version-banner parsing (offline)
+│   └── test_cli_reader.py      # prompt detection can't be faked by '# ' comment lines
+├── firmware/             # firmware images (offline)
+│   └── test_firmware_image.py  # Intel HEX → bin, vector-table checks, image discovery
+├── backup/               # backup naming/completeness, build option+release logic (offline)
+│   └── test_backup_and_build.py
+├── commands/             # the `drone` commands end to end (shells out to the wrapper)
+│   └── test_drone_cli.py       # offline refusals; --hardware backup/probe; --network build
 ├── elrs/                 # ELRS-over-SPI implementation
 │   ├── test_01_msp_connection.py   # FC port exists, MSP probe responds
 │   ├── test_02_spi_flash.py        # MSP_DATAFLASH_SUMMARY sane (size, used<=total)
@@ -440,12 +448,25 @@ python3 -m pytest tests/ --hardware --integration -v
 
 Flags (see `tests/conftest.py`):
 - `--hardware` — FC connected via USB-C (required for all `elrs/` tests
-  and most `mavlink/` tests).
+  and most `mavlink/` tests). Read-only: `--hardware` alone never writes
+  FC config.
+- `--hardware-write` — also run the tests that write config (currently the
+  `restore-config` round trip). They back the FC up first and put it back,
+  but an interrupted run still leaves a rewritten config, so this is opt-in
+  on top of `--hardware`.
+- `--network` — call the Betaflight cloud build server (`drone build`).
 - `--integration` — ELRS WiFi backpack reachable (default `10.0.0.1`,
   override with `--backpack-ip` or `DRONE_BACKPACK_IP`).
 - `--fc-port <dev>` — override FC port (else auto-detected).
 - `--udp-port <N>` — MAVLink UDP port for `test_udp_stream.py` (default
   14550).
+
+`tests/commands/` shells out to the `drone` wrapper, so it needs the serial
+port free — run it on its own rather than alongside the suites that hold a
+session-long connection:
+```
+python3 -m pytest tests/commands --hardware
+```
 
 Tests not matching the active flags are auto-skipped, not failed —
 `python3 -m pytest tests/ -q` with no flags collects all 60 tests and

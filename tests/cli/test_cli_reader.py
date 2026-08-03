@@ -12,8 +12,10 @@ _TOOLS_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__f
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
+from lib import serial_utils
 from lib.cli import parse_version_banner
-from lib.serial_utils import read_until_idle, send_cli_cmd, wait_for_prompt
+from lib.serial_utils import (read_until_idle, send_cli_cmd, wait_for_fc_port,
+                              wait_for_prompt)
 
 FAST_SETTLE = 0.01
 
@@ -88,6 +90,20 @@ def test_send_cli_cmd_returns_full_dump():
     out = send_cli_cmd(ser, "diff all", 2.0, FAST_SETTLE)
     assert out.splitlines()[-1] == "save"
     assert "board_name BLADE_F7" in out
+
+
+def test_wait_for_fc_port_rides_out_a_reboot(monkeypatch):
+    # The FC reboots when a CLI session ends, so the port vanishes for a
+    # second or two — that must not read as "no FC attached".
+    answers = ["", "", "/dev/tty.usbmodem123"]
+    monkeypatch.setattr(serial_utils, "find_fc_port", lambda *a, **k: answers.pop(0))
+    assert wait_for_fc_port(timeout=5.0, poll=0.01) == "/dev/tty.usbmodem123"
+    assert answers == []
+
+
+def test_wait_for_fc_port_gives_up_when_there_is_no_fc(monkeypatch):
+    monkeypatch.setattr(serial_utils, "find_fc_port", lambda *a, **k: "")
+    assert wait_for_fc_port(timeout=0.05, poll=0.01) == ""
 
 
 def test_parse_betaflight_banner():

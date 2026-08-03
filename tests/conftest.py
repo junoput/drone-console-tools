@@ -46,6 +46,15 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="Run tests that require WiFi backpack reachable",
     )
     parser.addoption(
+        "--hardware-write", action="store_true", default=False,
+        help="Run FC tests that WRITE config (they restore it afterwards). "
+             "Implies --hardware.",
+    )
+    parser.addoption(
+        "--network", action="store_true", default=False,
+        help="Run tests that call the Betaflight cloud build server",
+    )
+    parser.addoption(
         "--fc-port", default=None,
         help="Force FC serial port (default: auto-detect)",
     )
@@ -62,6 +71,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "hardware: requires FC on USB-C")
     config.addinivalue_line("markers", "integration: requires WiFi backpack reachable")
+    config.addinivalue_line("markers", "hardware_write: writes FC config, then restores it")
+    config.addinivalue_line("markers", "network: calls the Betaflight cloud build server")
 
 
 def pytest_collection_modifyitems(
@@ -69,12 +80,23 @@ def pytest_collection_modifyitems(
 ) -> None:
     skip_hw = pytest.mark.skip(reason="Pass --hardware to run FC tests")
     skip_int = pytest.mark.skip(reason="Pass --integration to run backpack tests")
+    skip_net = pytest.mark.skip(reason="Pass --network to run build-server tests")
+    skip_write = pytest.mark.skip(
+        reason="Pass --hardware-write to run tests that write FC config")
+
+    # Writing config is opt-in on its own: --hardware alone must never modify
+    # the FC, so a run left half-finished cannot cost someone their tune.
+    hardware = config.getoption("--hardware") or config.getoption("--hardware-write")
 
     for item in items:
-        if "hardware" in item.keywords and not config.getoption("--hardware"):
+        if "hardware" in item.keywords and not hardware:
             item.add_marker(skip_hw)
+        if "hardware_write" in item.keywords and not config.getoption("--hardware-write"):
+            item.add_marker(skip_write)
         if "integration" in item.keywords and not config.getoption("--integration"):
             item.add_marker(skip_int)
+        if "network" in item.keywords and not config.getoption("--network"):
+            item.add_marker(skip_net)
 
 
 # ── Session-scoped fixtures ──────────────────────────────────────────────────
@@ -88,8 +110,10 @@ def fc_port(request: pytest.FixtureRequest) -> str:
     env = os.environ.get("DRONE_FC_PORT", "")
     if env:
         return env
-    from lib.serial_utils import find_fc_port
-    port = find_fc_port()
+    # Wait rather than probe once: the FC reboots when a CLI session ends, so
+    # a test run that follows any CLI command starts with the port missing.
+    from lib.serial_utils import wait_for_fc_port
+    port = wait_for_fc_port(20.0)
     if not port:
         pytest.skip("No FC serial port found — connect FC via USB-C or pass --fc-port")
     return port
