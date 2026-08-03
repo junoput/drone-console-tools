@@ -17,6 +17,10 @@ import time
 
 BAUD: int = 115200
 PROMPT: bytes = b"# "
+# Quiet time that marks the end of a response.  The FC streams a dump in
+# bursts, so anything shorter risks cutting a dump short; anything longer just
+# slows every command down.
+SETTLE: float = 0.3
 _MSP_PROBE_CMD: bytes = b"$M<\x00\x01\x01"  # MSP v1 MSP_PROTOCOL_VERSION
 
 
@@ -109,32 +113,60 @@ def find_tx_port(baud: int = BAUD) -> str:
     return ""
 
 
-def wait_for_prompt(ser: "serial.Serial", timeout: float) -> bytes:
-    """Read from ser until INAV CLI prompt ('# ') seen or timeout.
+def read_until_idle(ser: "serial.Serial", timeout: float,
+                    settle: float = SETTLE) -> bytes:
+    """Read from ser until it stops sending for `settle` seconds, or timeout.
+
+    For output whose end cannot be recognised from its content.  Returns all
+    bytes read.
+    """
+    buf = b""
+    last = time.monotonic()
+    deadline = last + timeout
+    while time.monotonic() < deadline:
+        chunk = ser.read(ser.in_waiting or 1)
+        if chunk:
+            buf += chunk
+            last = time.monotonic()
+        elif buf and time.monotonic() - last >= settle:
+            break
+    return buf
+
+
+def wait_for_prompt(ser: "serial.Serial", timeout: float,
+                    settle: float = SETTLE) -> bytes:
+    """Read from ser until the CLI prompt ('# ') is reached, or timeout.
+
+    The prompt is only recognised at the *end* of the buffer after the FC has
+    been quiet for `settle` seconds.  A plain 'is "# " in the buffer' test is
+    wrong: every comment line of a `dump`/`diff` starts with '# ', so it stops
+    the read on the first comment and truncates the output.
 
     Uses in_waiting to avoid pyserial blocking on large reads.
     Returns all bytes read (including the prompt).
     """
     buf = b""
-    deadline = time.monotonic() + timeout
+    last = time.monotonic()
+    deadline = last + timeout
     while time.monotonic() < deadline:
-        avail = ser.in_waiting
-        chunk = ser.read(avail if avail else 1)
+        chunk = ser.read(ser.in_waiting or 1)
         if chunk:
             buf += chunk
-            if PROMPT in buf:
-                break
+            last = time.monotonic()
+        elif buf.endswith(PROMPT) and time.monotonic() - last >= settle:
+            break
     return buf
 
 
-def send_cli_cmd(ser: "serial.Serial", cmd: str, timeout: float = 4.0) -> str:
+def send_cli_cmd(ser: "serial.Serial", cmd: str, timeout: float = 4.0,
+                 settle: float = SETTLE) -> str:
     """Send one CLI command, wait for prompt, return decoded response.
 
     Strips the echoed command and trailing '# ' prompt.
     Assumes CLI mode already active (call enter_cli() first).
     """
     ser.write((cmd + "\r\n").encode())
-    raw = wait_for_prompt(ser, timeout)
+    raw = wait_for_prompt(ser, timeout, settle)
     text = raw.decode(errors="replace")
     echo = cmd + "\r\n"
     if text.startswith(echo):
