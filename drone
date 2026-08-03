@@ -20,9 +20,10 @@ BAUD=115200
 # bin/*.bin is used (resolved lazily in cmd_flash/cmd_status).
 DEFAULT_FIRMWARE="${DRONE_FIRMWARE:-}"
 
-# Newest firmware image in bin/, or empty if none.
+# Newest firmware image in bin/, or empty if none. Cloud builds are .hex,
+# local/dfu-util images are .bin — both are flashable (see lib/firmware.py).
 _newest_firmware() {
-    ls -t "$HW_DIR/bin/"*.bin 2>/dev/null | head -1 || true
+    ls -t "$HW_DIR/bin/"*.bin "$HW_DIR/bin/"*.hex 2>/dev/null | head -1 || true
 }
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -227,18 +228,69 @@ cmd_dfu() {
     [[ "$v" == "betaflight" ]] && cmd="bl"
     info "Sending bootloader command '$cmd' to $port (${v:-unknown})"
     python3 "$TOOLS_DIR/drone_debug.py" "$port" "$BAUD" "$cmd"
-    info "Waiting for DFU enumeration (~4s)..."
-    sleep 4
-    info "DFU devices now:"
-    dfu-util --list 2>&1 | grep -E "Found|No DFU" || true
+    _wait_for_dfu "${DRONE_DFU_TIMEOUT:-20}"
+}
+
+# Poll dfu-util until the bootloader enumerates, or explain why it did not.
+_wait_for_dfu() {
+    local timeout="$1" waited=0
+    require_tool dfu-util "brew install dfu-util"
+    info "Waiting up to ${timeout}s for DFU enumeration..."
+    while (( waited < timeout )); do
+        if dfu-util --list 2>&1 | grep -q "Found DFU"; then
+            dfu-util --list 2>&1 | grep "Found DFU"
+            info "FC is in DFU mode — run: drone flash [firmware]"
+            return 0
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    echo "" >&2
+    echo "No DFU device after ${timeout}s. The FC left USB but its ROM" >&2
+    echo "bootloader is not enumerating — usually means the board needs the" >&2
+    echo "bootloader forced in hardware:" >&2
+    echo "  1. unplug USB" >&2
+    echo "  2. short the BOOT pads (or hold the BOOT button) on the FC" >&2
+    echo "  3. plug USB back in, keep BOOT shorted ~2s, then release" >&2
+    echo "  4. re-check with: drone dfu-status" >&2
+    echo "Nothing has been written to flash; a plain replug returns the FC" >&2
+    echo "to normal." >&2
+    return 1
+}
+
+# dfu-status — report whether a DFU device is present (no reboot, no flashing)
+cmd_dfu_status() {
+    require_tool dfu-util "brew install dfu-util"
+    local found
+    found=$(dfu-util --list 2>&1 | grep "Found DFU" || true)
+    if [[ -n "$found" ]]; then
+        echo "$found"
+        info "FC is in DFU mode — run: drone flash [firmware]"
+        return 0
+    fi
+    info "No DFU device. FC serial port: $(find_port_raw || true)"
+    return 1
 }
 
 # flash [firmware] — flash firmware via dfu-util
 cmd_flash() {
     require_tool dfu-util "brew install dfu-util"
+    require_pyserial
     local firmware="${1:-${DEFAULT_FIRMWARE:-$(_newest_firmware)}}"
-    [[ -n "$firmware" ]] || die "No firmware given and no *.bin in $HW_DIR/bin/. Pass a path or set DRONE_FIRMWARE."
+    [[ -n "$firmware" ]] || die "No firmware given and no *.bin/*.hex in $HW_DIR/bin/. Pass a path or set DRONE_FIRMWARE."
     [[ -f "$firmware" ]] || die "Firmware not found: $firmware"
+    # Cloud builds arrive as .hex; dfu-util needs a flat binary at the load
+    # address, so convert (and vet the vector table) before touching the FC.
+    firmware=$(python3 -c "
+import sys
+sys.path.insert(0, '$TOOLS_DIR')
+from pathlib import Path
+from lib.firmware import FirmwareError, resolve_flashable
+try:
+    print(resolve_flashable(Path('$firmware')))
+except FirmwareError as e:
+    sys.exit(f'ERROR: {e}')
+") || die "Firmware image rejected — see above."
     info "Firmware: $firmware ($(ls -lh "$firmware" | awk '{print $5}'))"
     echo ""
     echo "=== DFU devices ==="
@@ -251,6 +303,40 @@ cmd_flash() {
     info "Flashing → 0x08000000"
     dfu-util -a 0 -s 0x08000000:leave -D "$firmware"
     info "Flash complete. FC will reboot."
+}
+
+# backup [--out DIR] — save the full FC config (diff + dump + version/status)
+cmd_backup() {
+    require_pyserial
+    local port
+    port=$(find_port)
+    [[ -n "$port" ]] || die "No FC port found. Connect FC via USB-C."
+    python3 "$TOOLS_DIR/drone_backup.py" "$port" "$BAUD" save "$@"
+}
+
+# restore-config <file> — replay a backup taken with 'drone backup'
+cmd_restore_config() {
+    require_pyserial
+    [[ $# -ge 1 ]] || die "Usage: drone restore-config <backup.txt> [--dry-run]"
+    local file="$1"; shift
+    [[ -f "$file" ]] || die "Backup not found: $file"
+    local port=""
+    # --dry-run only reads the file, so it works with no FC attached.
+    if [[ "${1:-}" != "--dry-run" ]]; then
+        port=$(find_port)
+        [[ -n "$port" ]] || die "No FC port found. Connect FC via USB-C."
+    fi
+    python3 "$TOOLS_DIR/drone_backup.py" "${port:-none}" "$BAUD" \
+        restore "$file" "$@"
+}
+
+# build [--add OPT] [--release R] — rebuild firmware on the BF cloud builder
+cmd_build() {
+    require_pyserial
+    # Port is optional: without an FC the build falls back to server defaults.
+    local port
+    port=$(find_port || true)
+    python3 "$TOOLS_DIR/drone_cloudbuild.py" "$port" "$BAUD" "$@"
 }
 
 # restore — re-apply UID + rate_index after reflash (EEPROM wiped on flash)
@@ -402,6 +488,15 @@ cmd_rx() {
     exec python3 "$TOOLS_DIR/elrs_rx.py" "$@"
 }
 
+# elrs [version|target|fetch|build|flash|update] — ELRS firmware pipeline.
+# Wraps the release bundle's flasher.pyz (same engine as the Configurator):
+# WiFi API for version/target, artifactory for bundles, Betaflight
+# passthrough (USB) or WiFi upload for programming.
+cmd_elrs() {
+    require_tool python3 "pre-installed on macOS"
+    exec python3 "$TOOLS_DIR/elrs_fw.py" "$@"
+}
+
 # blackbox [info|download|erase|plot] — SPI flash blackbox operations via MSP
 cmd_blackbox() {
     require_pyserial
@@ -447,10 +542,18 @@ GPS
   gps                             Diagnose GPS: live fix (sats/3D) + config checks
   gps --dump <cli.txt>            Analyse GPS config from a saved CLI dump (no FC)
 
+CONFIG BACKUP
+  backup [--out DIR]              Save diff all + dump all + version/status
+  restore-config <file>           Replay a saved backup ('--dry-run' to preview)
+
 FLASHING
+  build [--add OPT] [--release R] Rebuild firmware on the Betaflight cloud
+                                  builder, keeping the FC's current options
   dfu                             Reboot FC into DFU bootloader (INAV 'dfu' / Betaflight 'bl')
-  flash [firmware.bin]            Flash via dfu-util (default: newest bin/*.bin or $DRONE_FIRMWARE)
-  restore                         Re-apply UID + rate_index after reflash
+  dfu-status                      Report whether a DFU device is present
+  flash [firmware]                Flash via dfu-util; .hex is converted to .bin
+                                  (default: newest bin/* or $DRONE_FIRMWARE)
+  restore                         Re-apply LionBee UID + rate_index after reflash
   mmix-restore                    Re-apply LionBee V2 motor mixer after 'defaults'
 
 ELRS RECEIVER (WiFi)
@@ -463,6 +566,14 @@ ELRS RECEIVER (WiFi)
   rx backup-target [file]         Download hardware-layout target (/hardware.json)
   rx upload-target <file>         Upload hardware-layout target, then: rx reboot
   rx reboot                       Reboot RX (apply config / exit WiFi)
+
+ELRS FIRMWARE (version / target / build / flash — each step or all at once)
+  elrs version                    RX firmware version + target via WiFi API
+  elrs target [--list [vendor]]   Show detected/cached target; browse targets.json
+  elrs fetch <ver>                Download official firmware bundle (artifactory)
+  elrs build <ver>                Bake UID/wifi/layout into release bin (no flash)
+  elrs flash <ver> [--via bf|wifi] Program RX (bf = Betaflight passthrough USB, default)
+  elrs update <ver>               fetch + build + flash + post-flash checklist
 
 TELEMETRY / MAVLINK
   mavlink [--ip X] [--port N]     Sniff MAVLink UDP from WiFi backpack (default: :14550)
@@ -487,6 +598,10 @@ ENVIRONMENT OVERRIDES
   DRONE_BIN_DIR=<dir>             Where bin/ lives (default: alongside this script)
   DRONE_BACKPACK_IP=<ip>          Backpack IP (default: 10.0.0.1)
   DRONE_RX_IP=<ip>                ELRS RX WiFi IP for 'rx' (default: 10.0.0.1)
+  DRONE_BACKUP_DIR=<dir>          Where 'backup' writes (default: <repo>/backups)
+  DRONE_DFU_TIMEOUT=<sec>         How long 'dfu' waits for enumeration (20)
+  DRONE_BUILD_SERVER=<url>        Cloud build server (build.betaflight.com)
+  DRONE_BUILD_CLIENT=<ver>        Configurator version sent to that server
 
 REQUIREMENTS
   dfu-util       brew install dfu-util
@@ -503,7 +618,10 @@ EXAMPLES
   drone gps --dump BTFL_cli_dump.txt
   drone debug "version"
   drone debug "elrs_mavlink"
+  drone backup
+  drone build --add USE_MAG
   drone dfu && drone flash
+  drone restore-config backups/BTFL_cli_Speedy_Bee_20260803_120000_BLADE_F7_diff.txt
   drone restore
   drone blackbox info
   drone blackbox download flight1.bbl
@@ -544,12 +662,17 @@ case "$cmd" in
     debug)        cmd_debug          "$@" ;;
     gps)          cmd_gps            "$@" ;;
     dfu)          cmd_dfu            "$@" ;;
+    dfu-status)   cmd_dfu_status     "$@" ;;
+    build)        cmd_build          "$@" ;;
     flash)        cmd_flash          "$@" ;;
+    backup)       cmd_backup         "$@" ;;
+    restore-config) cmd_restore_config "$@" ;;
     restore)      cmd_restore        "$@" ;;
     mmix-restore) cmd_mmix_restore   "$@" ;;
     mavlink)      cmd_mavlink        "$@" ;;
     backpack)     cmd_backpack       "$@" ;;
     rx)           cmd_rx             "$@" ;;
+    elrs)         cmd_elrs           "$@" ;;
     blackbox)     cmd_blackbox       "$@" ;;
     pid)          cmd_pid            "$@" ;;
     benchmark)    cmd_benchmark      "$@" ;;

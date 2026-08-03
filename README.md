@@ -127,23 +127,53 @@ Run `./drone help` for the full command reference. Summary:
   drone gps --dump BTFL_cli_SPEEDY_BEE_*.txt
   ```
 
+### Config backup
+- `drone backup [--out DIR]` — save `diff all` (the restore source),
+  `dump all` (reference) and `version`/`status` to `$DRONE_BACKUP_DIR`
+  (default `backups/`). Files are named the way Configurator names its
+  backups, from what the FC reports: `BTFL_cli_<craft>_<stamp>_<board>_*.txt`.
+  The capture is checked for completeness before it is called good.
+- `drone restore-config <file> [--dry-run]` — replay a saved backup, one
+  command at a time, reporting every line the FC rejects (that is where
+  parameters renamed between firmware versions show up). `--dry-run` prints
+  the commands and needs no FC.
+
 ### Flashing
+- `drone build [--add OPT] [--remove OPT] [--release R] [--target T]
+  [--dry-run]` — rebuild firmware on Betaflight's cloud build server.
+  Betaflight ≥ 4.4 compiles per-feature, so adding a sensor means rebuilding:
+  `drone build --add USE_MAG` gives the attached FC's current build plus
+  magnetometer support. Target, release and options all default to what the
+  FC reports — options are recovered by probing the settings each build
+  option brings with it, since the server cannot hand back an expired build's
+  option list. Release defaults to the newest non-withdrawn one in the same
+  line as the running firmware, which keeps a config backup replayable.
+  The image lands in `bin/`; nothing is flashed.
 - `drone dfu` — reboot FC into DFU bootloader (INAV sends `dfu`, Betaflight
   sends `bl` — chosen from the detected firmware). FC must be running, port
-  free.
-- `drone flash [firmware.bin]` — flash via `dfu-util` (defaults to the
-  newest `bin/*.bin`).
+  free. Polls for up to `$DRONE_DFU_TIMEOUT` seconds (20) and, if the
+  bootloader never enumerates, explains the BOOT-pad fallback.
+- `drone dfu-status` — is a DFU device present? No reboot, no flashing.
+- `drone flash [firmware]` — flash via `dfu-util`. A `.hex` (what the cloud
+  builder returns) is converted to `.bin` and its vector table checked before
+  anything is written. Defaults to the newest image in `bin/`.
 - `drone restore` — re-apply ELRS UID + `rate_index` after a reflash
-  (these live in EEPROM and are wiped by `flash`).
+  (LionBee-specific values; for any other craft use `restore-config`).
 - `drone mmix-restore` — re-apply the LionBee V2 motor mixer after
   `defaults`.
 
 Typical reflash sequence:
 ```
+drone backup                                  # before anything
+drone build --add USE_MAG                     # only when build options change
 drone dfu && drone flash
-drone restore
-drone mmix-restore   # only if 'defaults' was also run
+drone restore-config backups/BTFL_cli_*_diff.txt
+drone mmix-restore   # LionBee only, and only if 'defaults' was also run
 ```
+
+Some boards will not enter DFU from software: the FC leaves USB but the ROM
+bootloader never enumerates. Short the board's BOOT pads while plugging USB
+in, then `drone dfu-status`.
 
 ### Telemetry / MAVLink
 - `drone mavlink [--ip X] [--port N]` — sniff MAVLink UDP from the ELRS
@@ -297,7 +327,13 @@ the test suite. Not invoked directly.
     (env override → MSP/CLI probe → first available port).
   - `enter_cli(ser)` — send `#\r\n`, wait for the `# ` prompt (with one
     retry).
-  - `wait_for_prompt(ser, timeout)` — read until `# ` or timeout.
+  - `wait_for_prompt(ser, timeout, settle)` — read until the buffer *ends*
+    with `# ` and the FC has been quiet for `settle` seconds, or timeout.
+    The end-anchoring matters: every comment line of a `dump`/`diff` starts
+    with `# `, so a plain "contains" test truncates a 1500-line dump to its
+    first few lines.
+  - `read_until_idle(ser, timeout, settle)` — read until the FC stops
+    sending, for output whose end cannot be recognised from its content.
   - `send_cli_cmd(ser, cmd, timeout)` — send a CLI command, return the
     response with the echo and prompt stripped.
 
@@ -332,6 +368,25 @@ the test suite. Not invoked directly.
     the resulting `SerialException` (USB drops on reboot) is swallowed for
     these, re-raised for everything else.
   - `cli.variant()` — firmware family parsed from the `version` banner.
+  - `cli.board()` / `parse_version_banner(text)` — board identity from that
+    same banner: variant, firmware, `board_name`, `manufacturer_id`, MCU.
+  - `cli.dump(cmd)` — bulk output (`dump all`, `diff all`) with a timeout
+    that suits thousands of lines.
+  - `cli.has(param)` — does the firmware know this setting? A build option
+    that was not compiled in takes its settings with it, so this doubles as
+    a probe for compiled-in features (`cli.has("mag_hardware")` is False on
+    a build without `USE_MAG`).
+
+- **`lib/firmware.py`** — firmware images on disk, no serial or network:
+  - `hex_to_bin(text, base)` — Intel HEX → flat binary, padding record gaps
+    with erased-flash bytes; raises on checksum errors and stray records.
+  - `check_image(blob)` — vector-table sanity (initial stack pointer in
+    SRAM, reset vector in flash). Cheap way to catch a bad conversion
+    before it reaches the FC.
+  - `resolve_flashable(path)` — hand it a `.bin` or `.hex`, get back a
+    dfu-util-ready `.bin` (converted next to the source, reused when
+    current).
+  - `find_images(dir)` / `default_bin_dir(repo)` — image discovery.
 
 ---
 
